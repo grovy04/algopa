@@ -3,6 +3,7 @@ from typing import Annotated, Literal, NotRequired, TypedDict
 from fastapi import FastAPI, HTTPException, Query
 
 from agents.lesson import LessonGenerationError, LessonResult, create_lesson
+from notion import NotionPageResult, NotionPublishError, publish_lesson_to_notion
 from youtube import YoutubeProcessingError, YoutubeTextResult, get_youtube_text
 
 
@@ -24,11 +25,12 @@ class LectureRequest(TypedDict):
 
 
 class LectureResponse(TypedDict):
-    """입력값과 YouTube 텍스트 추출 결과를 담는 응답 데이터."""
+    """강의자료 생성과 Notion 발행 결과를 담는 응답 데이터."""
 
     lecture_request: LectureRequest
     youtube: YoutubeTextResult
     lesson: LessonResult
+    notion: NotionPageResult
 
 
 app = FastAPI(title="강의자료 생성 API")
@@ -95,8 +97,20 @@ def receive_lecture_request(
     print("\n=== Generated lesson ===")
     print(lesson_result["markdown"])
 
+    try:
+        notion_result = publish_lesson_to_notion(
+            lesson_result,
+            lecture_request.get("notion_parent_page_id"),
+        )
+    except NotionPublishError as error:
+        raise HTTPException(status_code=502, detail=str(error)) from error
+
+    print("\n=== Notion page ===")
+    print(notion_result["page_url"])
+
     return {
         "lecture_request": lecture_request,
         "youtube": youtube_result,
         "lesson": lesson_result,
+        "notion": notion_result,
     }
