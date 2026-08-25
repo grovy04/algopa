@@ -1,0 +1,18 @@
+# UV 가상환경
+.venv/
+
+# 환경변수
+.env
+
+# Python 캐시
+__pycache__/
+*.py[cod]
+
+# IDE 설정
+.vscode/
+.idea/
+
+# 테스트 및 빌드 파일
+.pytest_cache/
+dist/
+build/

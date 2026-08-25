@@ -1,0 +1,42 @@
+[project]
+name = "myjob"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.12, <3.14"
+dependencies = [
+    "chromadb>=1.5.9",
+    "fastapi[standard]>=0.141.1",
+    "langchain>=1,<2",
+    "langchain-openai>=1,<2",
+    "langgraph>=1,<2",
+    "mglearn>=0.2.0",
+    "openai>=3.3.1",
+    "opencv-python>=5.0.0.93",
+    "python-dotenv>=1.2.2",
+    "requests>=2.34.2",
+    "seaborn>=0.13.2",
+    "streamlit>=1.62.0",
+    "torch>=2.6.0",
+    "torchaudio>=2.6.0",
+    "torchvision>=0.21.0",
+    "transformers>=5.15.0",
+    "xgboost>=3.4.0",
+    "youtube-transcript-api>=1.2.4",
+    "yt-dlp>=2026.8.19",
+]
+
+[[tool.uv.index]]
+name = "pytorch"
+url = "https://download.pytorch.org/whl/cu124"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch" }
+torchvision = { index = "pytorch" }
+torchaudio = { index = "pytorch" }
+
+[dependency-groups]
+dev = [
+    "pytest>=9.1.1",
+]
