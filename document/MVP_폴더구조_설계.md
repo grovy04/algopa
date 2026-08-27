@@ -199,7 +199,7 @@ jobs/{jobId}
 - `api/` 폴더와 FastAPI 서버
 - LangGraph
 - ChromaDB 또는 벡터 검색
-- Redis와 작업 큐
+- 외부 캐시 서버와 작업 큐
 - 별도 프런트엔드 프로젝트
 - Agent별 독립 서버
 - Repository 패턴

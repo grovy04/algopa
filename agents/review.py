@@ -13,6 +13,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
 
 from agents.lesson import LessonResult
+from research import ResearchResult
 from youtube import YoutubeTextResult
 
 if TYPE_CHECKING:
@@ -172,10 +173,14 @@ def build_review_input(
     lecture_request: dict[str, object],
     youtube_result: YoutubeTextResult,
     lesson_result: LessonResult,
+    research_result: ResearchResult,
 ) -> str:
     """사용자 요청, 영상 텍스트와 강의자료를 LLM 검토 입력으로 조합한다."""
 
     request_json = json.dumps(lecture_request, ensure_ascii=False, indent=2)
+    web_sources = json.dumps(
+        research_result.get("sources", []), ensure_ascii=False, indent=2
+    )
     return f"""다음 자료를 비교하여 강의자료를 검토하세요.
 
 ## 사용자 요청
@@ -187,6 +192,12 @@ def build_review_input(
 <youtube_transcript>
 {youtube_result['transcript']}
 </youtube_transcript>
+
+## 웹 보완 자료
+
+<web_sources>
+{web_sources}
+</web_sources>
 
 ## 생성된 강의자료
 
@@ -228,19 +239,68 @@ def call_review_llm(instructions: str, review_input: str, model: str) -> ReviewR
 
 
 def normalize_llm_result(result: ReviewResult) -> ReviewResult:
-    """LLM 검토 결과의 필수 값과 범위를 확인한다."""
+    """LLM 검토 결과가 조금 달라도 안전한 warning 결과로 보정한다."""
 
-    status = result.get("status")
-    if status not in {"pass", "warning", "fail"}:
-        raise ReviewGenerationError("LLM 검토 상태가 올바르지 않습니다.")
+    raw_status = str(result.get("status", "")).strip().lower()
+    status_key = re.sub(r"[\s_-]+", " ", raw_status)
+    status_aliases: dict[str, Literal["pass", "warning", "fail"]] = {
+        "pass": "pass",
+        "passed": "pass",
+        "approved": "pass",
+        "success": "pass",
+        "통과": "pass",
+        "적합": "pass",
+        "warning": "warning",
+        "warn": "warning",
+        "caution": "warning",
+        "needs improvement": "warning",
+        "주의": "warning",
+        "경고": "warning",
+        "보완": "warning",
+        "개선 필요": "warning",
+        "fail": "fail",
+        "failed": "fail",
+        "rejected": "fail",
+        "critical": "fail",
+        "실패": "fail",
+        "부적합": "fail",
+        "거절": "fail",
+    }
+    status = status_aliases.get(status_key, "warning")
+    normalization_issues: list[ReviewIssue] = []
+    if status_key not in status_aliases:
+        add_issue(
+            normalization_issues,
+            "quality",
+            "LLM 검토 상태가 표준 형식이 아니어서 주의로 처리했습니다.",
+            "검토 내용을 확인한 뒤 발행 여부를 판단하세요.",
+        )
+
     try:
         score = max(0, min(100, int(result.get("score", 0))))
-    except (TypeError, ValueError) as error:
-        raise ReviewGenerationError("LLM 검토 점수가 올바르지 않습니다.") from error
+    except (TypeError, ValueError):
+        score = 0
+        status = "warning"
+        add_issue(
+            normalization_issues,
+            "quality",
+            "LLM 검토 점수를 해석하지 못해 0점으로 처리했습니다.",
+            "검토 내용을 확인한 뒤 필요하면 다시 검토하세요.",
+        )
 
-    issues = result.get("issues", [])
-    if not isinstance(issues, list):
-        raise ReviewGenerationError("LLM 검토 문제 목록이 올바르지 않습니다.")
+    raw_issues = result.get("issues", [])
+    if isinstance(raw_issues, list):
+        issues = [issue for issue in raw_issues if isinstance(issue, dict)]
+    else:
+        issues = []
+        status = "warning"
+        add_issue(
+            normalization_issues,
+            "quality",
+            "LLM 검토 문제 목록을 해석하지 못했습니다.",
+            "강의자료를 직접 확인한 뒤 발행 여부를 판단하세요.",
+        )
+    issues.extend(issue for issue in normalization_issues if issue not in issues)
     return {
         "status": status,
         "score": score,
@@ -253,6 +313,7 @@ def review_lesson(
     lecture_request: LectureRequest,
     youtube_result: YoutubeTextResult,
     lesson_result: LessonResult,
+    research_result: ResearchResult | None = None,
 ) -> ReviewResult:
     """규칙 검사와 LLM 검토를 합쳐 최종 발행 가능 여부를 판정한다."""
 
@@ -262,15 +323,22 @@ def review_lesson(
     llm_result = normalize_llm_result(
         call_review_llm(
             load_review_prompt(),
-            build_review_input(request_data, youtube_result, lesson_result),
+            build_review_input(
+                request_data,
+                youtube_result,
+                lesson_result,
+                research_result or {"query": "", "sources": []},
+            ),
             model,
         )
     )
 
     issues = rule_issues + [issue for issue in llm_result["issues"] if issue not in rule_issues]
-    if rule_issues or llm_result["status"] == "fail":
+    # 형식과 수량 문제는 자동 발행을 막지 않고 개선 경고로 전달한다.
+    # 내용 왜곡처럼 LLM이 심각한 문제로 판정한 경우에만 발행을 중단한다.
+    if llm_result["status"] == "fail":
         status: Literal["pass", "warning", "fail"] = "fail"
-    elif llm_result["status"] == "warning" or issues:
+    elif rule_issues or llm_result["status"] == "warning" or issues:
         status = "warning"
     else:
         status = "pass"
