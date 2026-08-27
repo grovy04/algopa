@@ -121,8 +121,8 @@ with st.form("lecture_request_form"):
 
     notion_parent_page_id = st.text_input(
         "Notion 상위 페이지 ID",
-        value="dummy",
-        help="개발 단계에서는 dummy 값을 사용합니다.",
+        placeholder="예: 1429989f-e8ac-4eff-bc8f-57f56486db54",
+        help="Notion 하위 페이지 발행이 필요할 때 상위 페이지 ID를 입력합니다.",
     )
     submitted = st.form_submit_button("요청 전달", type="primary")
 
@@ -166,7 +166,8 @@ if submitted:
             lecture_material = result.get("lecture_material", {})
             st.subheader(str(lecture_material.get("title", "생성된 강의자료")))
             st.write(lecture_material.get("summary", ""))
-            if output_file := lecture_material.get("output_file"):
-                st.info(f"저장 파일: {output_file}")
+            notion_result = lecture_material.get("notion")
+            if isinstance(notion_result, dict) and notion_result.get("page_url"):
+                st.link_button("Notion 페이지 열기", str(notion_result["page_url"]))
             st.subheader("전체 처리 결과")
             st.json(lecture_material)
