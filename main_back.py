@@ -1,13 +1,31 @@
+from pathlib import Path
 from threading import Lock
-from typing import Annotated, Literal, NotRequired, TypedDict
+from typing import Annotated, Literal, NotRequired, TypedDict, cast
 from uuid import uuid4
 
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Query
+from fastapi.responses import FileResponse
 
 from agents.lesson import LessonGenerationError, LessonResult, create_lesson
 from agents.review import ReviewGenerationError, ReviewResult, review_lesson
+from cache import (
+    GENERATION_CACHE_TTL_SECONDS,
+    YOUTUBE_CACHE_TTL_SECONDS,
+    build_generation_cache_key,
+    build_youtube_cache_key,
+    get_cached_json,
+    is_cache_enabled,
+    set_cached_json,
+)
 from notion import NotionPageResult, NotionPublishError, publish_lesson_to_notion
-from youtube import YoutubeProcessingError, YoutubeTextResult, get_youtube_text
+from pptx import PptxGenerationError, PptxResult, create_lesson_pptx
+from research import ResearchResult, search_with_fallback
+from youtube import (
+    YoutubeProcessingError,
+    YoutubeTextResult,
+    extract_video_id,
+    get_youtube_text,
+)
 
 
 class LectureRequest(TypedDict):
@@ -25,6 +43,7 @@ class LectureRequest(TypedDict):
     quiz_count: NotRequired[int]
     include_practice: NotRequired[bool]
     notion_parent_page_id: NotRequired[str]
+    output_format: NotRequired[Literal["notion", "pptx"]]
 
 
 class LectureResponse(TypedDict):
@@ -32,10 +51,77 @@ class LectureResponse(TypedDict):
 
     lecture_request: LectureRequest
     youtube: YoutubeTextResult
+    research: ResearchResult
     lesson: LessonResult
     review: ReviewResult
+    cache: NotRequired["CacheInfo"]
     notion: NotRequired[NotionPageResult]
+    notion_warning: NotRequired[str]
+    pptx: NotRequired[PptxResult]
 
+
+class CacheInfo(TypedDict):
+    """SQLite 캐시 사용 여부와 단계별 적중 결과."""
+
+    enabled: bool
+    youtube_hit: bool
+    generation_hit: bool
+
+
+def get_youtube_text_with_cache(youtube_url: str) -> tuple[YoutubeTextResult, bool]:
+    """동일 영상의 텍스트를 SQLite에서 우선 조회하고 없으면 새로 수집한다."""
+
+    video_id = extract_video_id(youtube_url)
+    cache_key = build_youtube_cache_key(video_id)
+    cached = get_cached_json(cache_key)
+    if cached and isinstance(cached.get("transcript"), str):
+        return cast(YoutubeTextResult, cached), True
+
+    youtube_result = get_youtube_text(youtube_url)
+    set_cached_json(cache_key, dict(youtube_result), YOUTUBE_CACHE_TTL_SECONDS)
+    return youtube_result, False
+
+
+def get_generation_with_cache(
+    lecture_request: LectureRequest,
+    youtube_result: YoutubeTextResult,
+) -> tuple[ResearchResult, LessonResult, ReviewResult, bool]:
+    """동일 조건의 검색·강의자료·검토 결과를 SQLite에서 우선 조회한다."""
+
+    cache_key = build_generation_cache_key(
+        dict(lecture_request),
+        dict(youtube_result),
+    )
+    cached = get_cached_json(cache_key)
+    if cached and all(
+        isinstance(cached.get(key), dict)
+        for key in ("research", "lesson", "review")
+    ):
+        return (
+            cast(ResearchResult, cached["research"]),
+            cast(LessonResult, cached["lesson"]),
+            cast(ReviewResult, cached["review"]),
+            True,
+        )
+
+    research_result = search_with_fallback(lecture_request, youtube_result)
+    lesson_result = create_lesson(lecture_request, youtube_result, research_result)
+    review_result = review_lesson(
+        lecture_request,
+        youtube_result,
+        lesson_result,
+        research_result,
+    )
+    set_cached_json(
+        cache_key,
+        {
+            "research": dict(research_result),
+            "lesson": dict(lesson_result),
+            "review": dict(review_result),
+        },
+        GENERATION_CACHE_TTL_SECONDS,
+    )
+    return research_result, lesson_result, review_result, False
 
 app = FastAPI(title="강의자료 생성 API")
 
@@ -63,6 +149,9 @@ def receive_lecture_request(
     notion_parent_page_id: Annotated[
         str | None, Query(description="Notion 상위 페이지 ID")
     ] = None,
+    output_format: Annotated[
+        Literal["notion", "pptx"], Query(description="출력 형식")
+    ] = "notion",
 ) -> LectureResponse:
     """입력값을 받은 뒤 YouTube 영상의 텍스트를 가져온다."""
 
@@ -72,6 +161,7 @@ def receive_lecture_request(
         "duration_minutes": duration_minutes,
         "output_language": output_language,
         "lesson_type": lesson_type,
+        "output_format": output_format,
     }
 
     # 전달된 선택값만 딕셔너리에 포함한다.
@@ -85,7 +175,7 @@ def receive_lecture_request(
         lecture_request["notion_parent_page_id"] = notion_parent_page_id
 
     try:
-        youtube_result = get_youtube_text(youtube_url)
+        youtube_result, youtube_cache_hit = get_youtube_text_with_cache(youtube_url)
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
     except YoutubeProcessingError as error:
@@ -94,21 +184,22 @@ def receive_lecture_request(
     print("Lecture request received:", lecture_request)
 
     try:
-        lesson_result = create_lesson(lecture_request, youtube_result)
-    except LessonGenerationError as error:
+        (
+            research_result,
+            lesson_result,
+            review_result,
+            generation_cache_hit,
+        ) = get_generation_with_cache(lecture_request, youtube_result)
+    except (LessonGenerationError, ReviewGenerationError) as error:
         raise HTTPException(status_code=502, detail=str(error)) from error
 
+    cache_info: CacheInfo = {
+        "enabled": is_cache_enabled(),
+        "youtube_hit": youtube_cache_hit,
+        "generation_hit": generation_cache_hit,
+    }
     print("\n=== Generated lesson ===")
     print(lesson_result["markdown"])
-    try:
-        review_result = review_lesson(
-            lecture_request,
-            youtube_result,
-            lesson_result,
-        )
-    except ReviewGenerationError as error:
-        raise HTTPException(status_code=502, detail=str(error)) from error
-
     print("\n=== Lesson review ===")
     print(review_result)
 
@@ -116,10 +207,29 @@ def receive_lecture_request(
         return {
             "lecture_request": lecture_request,
             "youtube": youtube_result,
+            "research": research_result,
             "lesson": lesson_result,
             "review": review_result,
+            "cache": cache_info,
         }
 
+
+    if output_format == "pptx":
+        try:
+            pptx_result, _ = create_lesson_pptx(
+                lesson_result, lecture_request, uuid4().hex
+            )
+        except PptxGenerationError as error:
+            raise HTTPException(status_code=502, detail=str(error)) from error
+        return {
+            "lecture_request": lecture_request,
+            "youtube": youtube_result,
+            "research": research_result,
+            "lesson": lesson_result,
+            "review": review_result,
+            "cache": cache_info,
+            "pptx": pptx_result,
+        }
 
     try:
         notion_result = publish_lesson_to_notion(
@@ -127,7 +237,15 @@ def receive_lecture_request(
             lecture_request.get("notion_parent_page_id"),
         )
     except NotionPublishError as error:
-        raise HTTPException(status_code=502, detail=str(error)) from error
+        return {
+            "lecture_request": lecture_request,
+            "youtube": youtube_result,
+            "research": research_result,
+            "lesson": lesson_result,
+            "review": review_result,
+            "cache": cache_info,
+            "notion_warning": str(error),
+        }
 
     print("\n=== Notion page ===")
     print(notion_result["page_url"])
@@ -135,8 +253,10 @@ def receive_lecture_request(
     return {
         "lecture_request": lecture_request,
         "youtube": youtube_result,
+        "research": research_result,
         "lesson": lesson_result,
         "review": review_result,
+        "cache": cache_info,
         "notion": notion_result,
     }
 
@@ -213,31 +333,90 @@ def run_lecture_job(job_id: str, lecture_request: LectureRequest) -> None:
             progress=10,
             message="YouTube 텍스트를 가져오고 있습니다.",
         )
-        youtube_result = get_youtube_text(lecture_request["youtube_url"])
-        update_lecture_job(
-            job_id,
-            step="lesson",
-            progress=30,
-            message="강의자료를 생성하고 있습니다.",
+        youtube_result, youtube_cache_hit = get_youtube_text_with_cache(
+            lecture_request["youtube_url"]
         )
-        lesson_result = create_lesson(lecture_request, youtube_result)
-        update_lecture_job(
-            job_id,
-            step="review",
-            progress=70,
-            message="강의자료의 품질을 검토하고 있습니다.",
+        generation_key = build_generation_cache_key(
+            dict(lecture_request),
+            dict(youtube_result),
         )
-        review_result = review_lesson(
-            lecture_request,
-            youtube_result,
-            lesson_result,
+        cached_generation = get_cached_json(generation_key)
+        generation_cache_hit = bool(
+            cached_generation
+            and all(
+                isinstance(cached_generation.get(key), dict)
+                for key in ("research", "lesson", "review")
+            )
         )
+
+        if generation_cache_hit and cached_generation:
+            research_result = cast(ResearchResult, cached_generation["research"])
+            lesson_result = cast(LessonResult, cached_generation["lesson"])
+            review_result = cast(ReviewResult, cached_generation["review"])
+            update_lecture_job(
+                job_id,
+                step="review",
+                progress=70,
+                message="캐시된 강의자료와 검토 결과를 사용했습니다.",
+            )
+        else:
+            update_lecture_job(
+                job_id,
+                step="research",
+                progress=20,
+                message=(
+                    "캐시된 YouTube 텍스트를 사용해 웹 자료를 검색하고 있습니다."
+                    if youtube_cache_hit
+                    else "강의 내용을 보완할 웹 자료를 검색하고 있습니다."
+                ),
+            )
+            research_result = search_with_fallback(
+                lecture_request, youtube_result
+            )
+            update_lecture_job(
+                job_id,
+                step="lesson",
+                progress=35,
+                message="강의자료를 생성하고 있습니다.",
+            )
+            lesson_result = create_lesson(
+                lecture_request, youtube_result, research_result
+            )
+            update_lecture_job(
+                job_id,
+                step="review",
+                progress=70,
+                message="강의자료의 품질을 검토하고 있습니다.",
+            )
+            review_result = review_lesson(
+                lecture_request,
+                youtube_result,
+                lesson_result,
+                research_result,
+            )
+            set_cached_json(
+                generation_key,
+                {
+                    "research": dict(research_result),
+                    "lesson": dict(lesson_result),
+                    "review": dict(review_result),
+                },
+                GENERATION_CACHE_TTL_SECONDS,
+            )
+
+        cache_info: CacheInfo = {
+            "enabled": is_cache_enabled(),
+            "youtube_hit": youtube_cache_hit,
+            "generation_hit": generation_cache_hit,
+        }
 
         result: LectureResponse = {
             "lecture_request": lecture_request,
             "youtube": youtube_result,
+            "research": research_result,
             "lesson": lesson_result,
             "review": review_result,
+            "cache": cache_info,
         }
         if review_result["status"] == "fail":
             update_lecture_job(
@@ -245,7 +424,30 @@ def run_lecture_job(job_id: str, lecture_request: LectureRequest) -> None:
                 status="completed",
                 step="completed",
                 progress=100,
-                message="검토를 통과하지 못해 Notion 발행을 중단했습니다.",
+                message=(
+                    "검토를 통과하지 못해 출력 생성을 중단했습니다."
+                ),
+                result=result,
+            )
+            return
+
+        if lecture_request.get("output_format", "notion") == "pptx":
+            update_lecture_job(
+                job_id,
+                step="pptx",
+                progress=90,
+                message="강의자료를 PPTX 파일로 만들고 있습니다.",
+            )
+            pptx_result, _ = create_lesson_pptx(
+                lesson_result, lecture_request, job_id
+            )
+            result["pptx"] = pptx_result
+            update_lecture_job(
+                job_id,
+                status="completed",
+                step="completed",
+                progress=100,
+                message="강의자료 생성과 PPTX 파일 생성을 완료했습니다.",
                 result=result,
             )
             return
@@ -256,10 +458,24 @@ def run_lecture_job(job_id: str, lecture_request: LectureRequest) -> None:
             progress=90,
             message="강의자료를 Notion에 저장하고 있습니다.",
         )
-        notion_result = publish_lesson_to_notion(
-            lesson_result,
-            lecture_request.get("notion_parent_page_id"),
-        )
+        try:
+            notion_result = publish_lesson_to_notion(
+                lesson_result,
+                lecture_request.get("notion_parent_page_id"),
+            )
+        except NotionPublishError as error:
+            result["notion_warning"] = str(error)
+            update_lecture_job(
+                job_id,
+                status="completed",
+                step="completed",
+                progress=100,
+                message=(
+                    "Notion 저장은 완료하지 못했지만 강의자료 생성을 완료했습니다."
+                ),
+                result=result,
+            )
+            return
         result["notion"] = notion_result
         update_lecture_job(
             job_id,
@@ -274,7 +490,7 @@ def run_lecture_job(job_id: str, lecture_request: LectureRequest) -> None:
         YoutubeProcessingError,
         LessonGenerationError,
         ReviewGenerationError,
-        NotionPublishError,
+        PptxGenerationError,
     ) as error:
         update_lecture_job(
             job_id,
@@ -318,6 +534,9 @@ def create_lecture_job(
     notion_parent_page_id: Annotated[
         str | None, Query(description="Notion 상위 페이지 ID")
     ] = None,
+    output_format: Annotated[
+        Literal["notion", "pptx"], Query(description="출력 형식")
+    ] = "notion",
 ) -> LectureJobCreated:
     """강의자료 생성 작업을 접수하고 즉시 작업 ID를 반환한다."""
 
@@ -327,6 +546,7 @@ def create_lecture_job(
         "duration_minutes": duration_minutes,
         "output_language": output_language,
         "lesson_type": lesson_type,
+        "output_format": output_format,
     }
     if title is not None:
         lecture_request["title"] = title
@@ -373,3 +593,26 @@ def read_lecture_job_result(job_id: str) -> LectureResponse:
     if result is None:
         raise HTTPException(status_code=500, detail="완료된 작업 결과가 없습니다.")
     return result
+
+@app.get("/lecture/{job_id}/pptx", response_class=FileResponse)
+def download_lecture_pptx(job_id: str) -> FileResponse:
+    """완료된 작업에서 생성한 PPTX 파일을 다운로드한다."""
+
+    job = get_lecture_job(job_id)
+    result = job.get("result")
+    pptx_result = result.get("pptx") if result else None
+    if job["status"] != "completed" or not pptx_result:
+        raise HTTPException(status_code=404, detail="생성된 PPTX 파일이 없습니다.")
+
+    filename = Path(pptx_result["filename"]).name
+    file_path = Path(__file__).resolve().parent / "generated" / filename
+    if not file_path.is_file():
+        raise HTTPException(status_code=404, detail="PPTX 파일을 찾을 수 없습니다.")
+    return FileResponse(
+        file_path,
+        filename=filename,
+        media_type=(
+            "application/vnd.openxmlformats-officedocument."
+            "presentationml.presentation"
+        ),
+    )

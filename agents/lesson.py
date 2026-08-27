@@ -11,6 +11,7 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_openai import ChatOpenAI
 from langgraph.graph import END, START, StateGraph
 
+from research import ResearchResult
 from youtube import YoutubeTextResult
 
 if TYPE_CHECKING:
@@ -20,7 +21,8 @@ if TYPE_CHECKING:
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 PROMPT_PATH = PROJECT_ROOT / "prompts" / "lesson.md"
 TEMPLATE_PATH = PROJECT_ROOT / "templates" / "lesson.md"
-DEFAULT_LESSON_MODEL = "gpt-5.4-mini"
+DEFAULT_LESSON_MODEL = "gpt-5.6-sol"
+# DEFAULT_LESSON_MODEL = "gpt-5.4-mini"
 
 
 class LessonResult(TypedDict):
@@ -37,6 +39,7 @@ class LessonState(TypedDict, total=False):
 
     lecture_request: dict[str, object]
     youtube_result: YoutubeTextResult
+    research_result: ResearchResult
     prompt: str
     template: str
     llm_input: str
@@ -83,11 +86,18 @@ def build_llm_input(
     template: str,
     lecture_request: dict[str, object],
     youtube_result: YoutubeTextResult,
+    research_result: ResearchResult,
 ) -> str:
-    """템플릿, 사용자 입력과 YouTube 텍스트를 LLM 입력으로 조합한다."""
+    """템플릿, 사용자 입력, YouTube와 웹 자료를 LLM 입력으로 조합한다."""
 
     request_json = json.dumps(
         lecture_request,
+        ensure_ascii=False,
+        indent=2,
+    )
+
+    web_sources = json.dumps(
+        research_result.get("sources", []),
         ensure_ascii=False,
         indent=2,
     )
@@ -113,6 +123,12 @@ def build_llm_input(
 <youtube_transcript>
 {youtube_result['transcript']}
 </youtube_transcript>
+
+## 웹 보완 자료
+
+<web_sources>
+{web_sources}
+</web_sources>
 """
 
 
@@ -167,6 +183,7 @@ def prepare_input_node(state: LessonState) -> LessonState:
 
     lecture_request = state["lecture_request"]
     youtube_result = state["youtube_result"]
+    research_result = state["research_result"]
     prompt = load_prompt()
     template = load_template()
 
@@ -177,6 +194,7 @@ def prepare_input_node(state: LessonState) -> LessonState:
             template=template,
             lecture_request=lecture_request,
             youtube_result=youtube_result,
+            research_result=research_result,
         ),
     }
 
@@ -238,6 +256,7 @@ lesson_graph = build_lesson_graph()
 def create_lesson(
     lecture_request: LectureRequest,
     youtube_result: YoutubeTextResult,
+    research_result: ResearchResult | None = None,
 ) -> LessonResult:
     """LangGraph를 실행해 최종 강의자료를 생성한다."""
 
@@ -246,6 +265,7 @@ def create_lesson(
         {
             "lecture_request": dict(lecture_request),
             "youtube_result": youtube_result,
+            "research_result": research_result or {"query": "", "sources": []},
             "model": model,
         }
     )

@@ -10,7 +10,9 @@
 - 현재 필요한 기능만 구현한다.
 - 사용되지 않는 폴더와 추상화 계층을 미리 만들지 않는다.
 - 각 Agent는 별도 서버가 아니라 하나의 Python 프로젝트 안에서 실행한다.
-- LangGraph, ChromaDB, Redis, 별도 작업 큐는 사용하지 않는다.
+- LangGraph는 Lesson Agent 내부에서 사용한다.
+- SQLite는 반복 생성 비용을 줄이는 로컬 캐시로 사용하며, 오류 발생 시 기존 흐름을 유지한다.
+- ChromaDB와 별도 작업 큐는 사용하지 않는다.
 - 기존 파일을 사용자 요청 없이 이동하거나 삭제하지 않는다.
 
 ## 프로젝트 구조
@@ -19,6 +21,7 @@
 C:\myJob_algopa\
 ├── main_front.py             # Streamlit 화면
 ├── main_back.py              # 백엔드 실행 진입점
+├── cache.py                  # 로컬 SQLite 캐시
 ├── workflow.py               # Agent 실행 순서
 ├── agents\
 │   ├── __init__.py
@@ -87,6 +90,13 @@ Agent와 외부 API 호출 코드를 별도 `services/` 폴더로 나누지 않�
 ## 데이터 전달
 
 MVP에서는 Agent 사이의 데이터를 하나의 `dict`로 전달한다. 구조가 복잡해지거나 필드 오류가 반복될 때만 Pydantic 모델을 추가한다.
+
+## SQLite 캐시
+
+- YouTube 텍스트는 영상 ID 기준으로 30일 캐시한다.
+- 강의자료와 검토 결과는 입력 조건, 모델, 프롬프트, 템플릿을 포함한 키로 7일 캐시한다.
+- Notion 저장과 PPTX 파일 생성은 매 요청마다 수행한다.
+- SQLite 파일을 자동으로 생성하며, 읽기·쓰기 오류가 발생하면 캐시 없이 계속 실행한다.
 
 ## Firebase
 

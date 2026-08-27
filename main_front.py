@@ -19,6 +19,7 @@ LESSON_TYPE_OPTIONS = {
     "이론": "theory",
     "실습": "practice",
 }
+OUTPUT_FORMAT_OPTIONS = {"Notion": "notion", "PPTX": "pptx"}
 
 
 def request_backend(
@@ -117,6 +118,7 @@ def build_request_params(
     quiz_count: int,
     include_practice: bool,
     notion_parent_page_id: str,
+    output_format: str,
 ) -> dict[str, object]:
     """화면 입력값을 FastAPI 쿼리 매개변수로 변환한다."""
 
@@ -128,6 +130,7 @@ def build_request_params(
         "lesson_type": lesson_type,
         "quiz_count": quiz_count,
         "include_practice": include_practice,
+        "output_format": output_format,
     }
     if title.strip():
         params["title"] = title.strip()
@@ -136,25 +139,75 @@ def build_request_params(
     return params
 
 
-def show_result(result: dict[str, Any]) -> None:
-    """생성된 강의자료와 Notion 페이지 링크를 화면에 표시한다."""
+def download_pptx(job_id: str) -> bytes:
+    """완료된 작업의 PPTX 파일 데이터를 가져온다."""
+
+    try:
+        response = requests.get(
+            f"{BACKEND_LECTURE_URL}/{job_id}/pptx",
+            timeout=30,
+        )
+    except requests.RequestException as error:
+        raise RuntimeError("PPTX 파일을 가져오지 못했습니다.") from error
+    if not response.ok:
+        raise RuntimeError(
+            f"PPTX 다운로드에 실패했습니다. (HTTP {response.status_code})"
+        )
+    return response.content
+
+
+def show_result(result: dict[str, Any], job_id: str) -> None:
+    """생성된 강의자료와 선택한 출력 결과를 화면에 표시한다."""
 
     lesson = result.get("lesson", {})
     notion = result.get("notion", {})
     notion_url = notion.get("page_url", "")
+    notion_warning = str(result.get("notion_warning", ""))
+    pptx = result.get("pptx", {})
     review = result.get("review", {})
+    cache = result.get("cache", {})
     review_status = review.get("status", "fail")
     review_score = int(review.get("score", 0))
 
+    output_format = result.get("lecture_request", {}).get(
+        "output_format", "notion"
+    )
+    output_label = "Notion 저장" if output_format == "notion" else "PPTX 생성"
     if review_status == "fail":
-        st.error("검토를 통과하지 못해 Notion에 저장하지 않았습니다.")
+        st.error(f"검토를 통과하지 못해 {output_label}을 중단했습니다.")
+    elif notion_warning:
+        st.warning(
+            "Notion 저장을 완료하지 못했지만 강의자료 생성은 완료했습니다. "
+            "페이지 하단에서 결과를 확인할 수 있습니다."
+        )
+        st.caption(notion_warning)
     elif review_status == "warning":
-        st.warning("개선할 항목이 있지만 Notion 저장을 완료했습니다.")
+        st.warning(f"개선할 항목이 있지만 {output_label}을 완료했습니다.")
     else:
-        st.success("강의자료 검토와 Notion 저장이 완료되었습니다.")
+        st.success(f"강의자료 검토와 {output_label}을 완료했습니다.")
+    if cache.get("generation_hit"):
+        st.info("이전에 생성한 강의자료와 검토 결과를 SQLite에서 불러왔습니다.")
+    elif cache.get("youtube_hit"):
+        st.info("캐시된 YouTube 텍스트를 사용해 강의자료를 생성했습니다.")
     if notion_url:
         st.link_button("Notion 페이지 열기", notion_url)
-
+    if pptx.get("filename"):
+        try:
+            pptx_data = download_pptx(job_id)
+        except RuntimeError as error:
+            st.error(str(error))
+        else:
+            st.download_button(
+                "PPTX 다운로드",
+                data=pptx_data,
+                file_name=str(pptx["filename"]),
+                mime=(
+                    "application/vnd.openxmlformats-officedocument."
+                    "presentationml.presentation"
+                ),
+                icon=":material/download:",
+                width="stretch",
+            )
 
     with st.container(border=True):
         st.subheader("검토 결과")
@@ -171,8 +224,9 @@ def show_result(result: dict[str, Any]) -> None:
                 )
         else:
             st.caption("발견된 문제가 없습니다.")
-    st.subheader(lesson.get("title", "생성된 강의자료"))
-    st.markdown(lesson.get("markdown", ""))
+    if not notion_warning:
+        st.subheader(lesson.get("title", "생성된 강의자료"))
+        st.markdown(lesson.get("markdown", ""))
 
     with st.expander("YouTube 텍스트 수집 정보"):
         youtube = result.get("youtube", {})
@@ -181,12 +235,44 @@ def show_result(result: dict[str, Any]) -> None:
         st.write(f"출처: {youtube.get('source_url', '-')}")
 
 
+    research = result.get("research", {})
+    with st.expander("웹 보완 자료"):
+        sources = research.get("sources", [])
+        if sources:
+            for source in sources:
+                st.link_button(
+                    str(source.get("title", "웹 출처")),
+                    str(source.get("url", "")),
+                    icon=":material/open_in_new:",
+                    width="stretch",
+                )
+        else:
+            st.caption(research.get("warning", "사용된 웹 보완 자료가 없습니다."))
+    if notion_warning:
+        with st.container(border=True):
+            st.subheader("Notion에 저장할 강의자료")
+            st.caption(
+                "Notion 연동 없이도 아래 내용을 확인하거나 Markdown 파일로 저장할 수 있습니다."
+            )
+            lesson_markdown = str(lesson.get("markdown", ""))
+            st.markdown(lesson_markdown)
+            st.download_button(
+                "Markdown 다운로드",
+                data=lesson_markdown,
+                file_name="lecture.md",
+                mime="text/markdown",
+                icon=":material/download:",
+                width="stretch",
+            )
+
 def main() -> None:
     """Streamlit 강의자료 생성 화면을 구성한다."""
 
-    st.set_page_config(page_title="AI 강의자료 생성기", page_icon="📚")
-    st.title("📚 AI 강의자료 생성기")
-    st.caption("YouTube 영상으로 강의자료를 만들고 Notion에 저장합니다.")
+    st.set_page_config(page_title="ALGOPA(AI 강의자료 생성기)", page_icon="📚")
+    st.title("📚 ALGOPA(AI 강의자료 생성기)")
+    st.caption(
+        "YouTube 영상으로 강의자료를 만들고 Notion 또는 PPTX로 출력합니다."
+    )
 
     with st.form("lecture_form"):
         youtube_url = st.text_input(
@@ -200,6 +286,11 @@ def main() -> None:
         audience = st.text_input(
             "학습 대상 *",
             placeholder="예: 비전공 성인 초급자",
+        )
+        output_format_label = st.segmented_control(
+            "출력 형식 *",
+            options=list(OUTPUT_FORMAT_OPTIONS),
+            default="Notion",
         )
 
         left_column, right_column = st.columns(2)
@@ -250,6 +341,7 @@ def main() -> None:
         quiz_count=int(quiz_count),
         include_practice=include_practice,
         notion_parent_page_id=notion_parent_page_id,
+        output_format=OUTPUT_FORMAT_OPTIONS[output_format_label or "Notion"],
     )
 
     progress_area = st.container(border=True)
@@ -268,7 +360,7 @@ def main() -> None:
         st.error(str(error))
         return
 
-    show_result(result)
+    show_result(result, job_id)
 
 
 if __name__ == "__main__":
