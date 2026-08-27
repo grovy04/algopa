@@ -89,4 +89,29 @@ def test_create_lecture_publishes_generated_markdown(monkeypatch):
     assert captured["markdown"] == "# GitHub 강의"
     assert captured["parent_page_id"] == "parent-page-id"
     assert result.lecture_material["notion"]["page_id"] == "created-page-id"
+    assert "markdown" not in result.lecture_material
     assert "Notion 발행" in result.message
+
+
+def test_create_lecture_excludes_markdown_without_notion(monkeypatch):
+    """Notion 발행이 없어도 응답에서 Markdown 본문을 제외하는지 검증한다."""
+
+    monkeypatch.setattr(
+        "main_back.generate_lecture_material",
+        lambda request: {
+            "title": "GitHub 강의",
+            "markdown": "# GitHub 강의",
+        },
+    )
+    request = LectureRequest(
+        youtube_url="https://youtu.be/example",
+        audience="초급 개발자",
+        duration_minutes=60,
+        output_language="ko",
+        lesson_type="theory",
+    )
+
+    result = create_lecture(request)
+
+    assert "markdown" not in result.lecture_material
+    assert result.lecture_material["title"] == "GitHub 강의"

@@ -143,6 +143,7 @@ def create_lecture(request: LectureRequest) -> LectureResult:
     else:
         message = "강의자료 생성이 완료되었습니다."
 
+    lecture_material.pop("markdown", None)
     return LectureResult(
         status="completed",
         message=message,
