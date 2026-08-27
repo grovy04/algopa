@@ -1,0 +1,70 @@
+ **디스크 용량 부족 문제**와 **Dockerfile `CMD` 수정 사항**을 완벽하게 반영하여 중복된 내용을 제거하고 최적화한 최종 배포 가이드입니다.
+
+특히 `docker load` 직후 `tar` 파일을 먼저 지워 컨테이너 실행에 필요한 여유 공간을 확보하도록 순서를 조정했습니다.
+
+---
+
+### 1. 로컬 PC 작업 (이미지 빌드 및 추출)
+
+터미널(PowerShell 또는 Bash)에서 실행하여 배포 파일을 생성합니다.
+
+```bash
+# 1. 도커 이미지 빌드 (캐시 없이 클린 빌드)
+docker build --no-cache -t algopa:latest .
+
+# 2. 빌드된 이미지를 단일 tar 파일로 내보내기
+docker save -o algopa.tar algopa:latest
+
+```
+
+> **[전송]** 생성된 `algopa.tar` 파일을 FileZilla 또는 SCP를 이용해 EC2 서버의 `/home/ubuntu` 경로로 업로드합니다.
+
+---
+
+### 2. AWS EC2 서버 작업 (배포 및 실행)
+
+SSH(PuTTY 등)로 서버 접속 후 `/home/ubuntu` 경로에서 순서대로 실행합니다.
+
+```bash
+# 1. 권한 설정 (최초 1회만 필요)
+cd /home/ubuntu
+sudo usermod -aG docker ubuntu
+newgrp docker
+
+# 2. 기존 컨테이너 및 구버전 이미지 강제 삭제
+docker rm -f mywebserver
+docker rmi -f algopa:latest
+
+# 3. [사전 용량 확보] 불필요한 도커 쓰레기 데이터 정리
+# (주의: docker load 전에 실행해야 새로 가져올 이미지가 지워지지 않음)
+docker system prune -a --volumes -f
+
+# 4. 새 이미지 불러오기
+docker load -i algopa.tar
+docker image ls
+
+# 5. [추가 용량 확보] 컨테이너 실행 전 tar 원본 파일 삭제
+# (컨테이너가 레이어를 압축 해제할 때 디스크가 가득 차는 것을 방지)
+rm -f /home/ubuntu/algopa.tar
+df -h /
+
+# 6. 새 컨테이너 실행
+# (Dockerfile에 Streamlit CMD가 반영되었으므로 명령어 추가 없이 바로 실행)
+docker run --name mywebserver -d -p 80:8501 algopa:latest
+
+```
+
+---
+
+### 💡 핵심 체크리스트 및 참고 사항
+
+| 항목 | 상세 내용 |
+| --- | --- |
+| **명령어 간소화** | `Dockerfile` 내부의 `CMD`를 Streamlit용으로 이미 변경했기 때문에, `docker run` 실행 시 맨 뒤에 추가 명령어를 적지 않아도 정상 구동됩니다. |
+| **디스크 용량 최적화** | 도커 캐시 정리(`prune`) $\rightarrow$ 이미지 로드(`load`) $\rightarrow$ 타르 삭제(`rm -f`) 순서를 지켜야 **8GB 기본 디스크 환경에서도 멈춤 없이 배포**가 가능합니다. |
+| **환경변수(.env) 적용** | OpenAI API Key 등 환경 변수가 필요하다면 `/home/ubuntu/.env` 파일을 만들고 실행 명령어 중간에 추가합니다.<br>
+
+<br>예: `docker run --name mywebserver -d -p 80:8501 --env-file .env algopa:latest` |
+| **브라우저 접속 주소** | **`[http://52.78.34.220](http://52.78.34.220)`** (포트 번호 입력 불필요). <br>
+
+<br>접속이 안 될 경우 AWS 보안 그룹(인바운드 규칙)에서 **80번 포트**가 열려있는지 확인하세요. |
